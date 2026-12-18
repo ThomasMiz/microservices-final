@@ -2,13 +2,14 @@
 
 A polyglot hotel-management system built as six independently deployable microservices. It combines synchronous REST APIs, asynchronous event-driven workflows, compensating transactions, end-to-end delivery pipelines, and Kubernetes infrastructure on AWS.
 
-CHotel was a final group project for the **Microservice Architectures** course at ITBA. The goal was not simply to split a CRUD application into services; we designed bounded contexts with Domain-Driven Design and Event Storming, made them communicate across boundaries, and used GitLab CI/CD pipelines to automate their delivery to a Kubernetes cluster running on AWS EC2.
+CHotel was the final group project for the **Microservice Architectures** course (73.40) at ITBA, developed from September to December 2025 by a team of four, and graded 10/10. The goal was not simply to split a CRUD application into services; we designed bounded contexts with Domain-Driven Design and Event Storming, made them communicate across boundaries, and used GitLab CI/CD pipelines to automate their delivery to a Kubernetes cluster running on AWS EC2.
 
-The original project was developed in private GitLab repositories. This repository consolidates a final snapshot of each of the nine repositories that made up the system.
+> [!NOTE]
+> **This is an archived project.** It was originally developed in nine private GitLab repositories, and this repository consolidates a final snapshot of each. The pipelines ran on GitLab and the AWS resources lived in an AWS Academy lab account, all of which has since been torn down. The pipelines and deployment configuration are kept for reference and won't run as-is.
 
 ## What makes this project interesting
 
-- **Technologically diverse:** the six microservices were implemented with a wide array of different languages and databases: Rust, Java, Python, and Go, PostgreSQL, MongoDB, as well as Redis and Kafka.
+- **Technologically diverse:** the team deliberately used a different stack for almost every service. The microservices are written in Rust, Java (Micronaut and Quarkus), Go and Python, with TypeScript for the end-to-end tests, and use PostgreSQL, MongoDB, Redis and Kafka.
 - **Real distributed workflows:** REST is used where an immediate decision is needed; Kafka and Redis Streams decouple lifecycle updates and long-running work.
 - **Business consistency without a shared database:** the Room Service flow is orchestrated as a distributed transaction with explicit confirmation, cancellation, and compensation paths.
 - **Delivery as part of the system:** every service has its own GitLab CI/CD pipeline, Helm chart, isolated Kubernetes namespaces, staging deployment, E2E test gate, and production promotion.
@@ -53,6 +54,22 @@ Each service owns its data. PostgreSQL backs transactional domains, MongoDB supp
 | **Room Service** | Menu, guest orders, order state, and the distributed order workflow. | Go, Gin, PostgreSQL + Redis Streams | Orchestrates Reservations, Billing, and Kitchen. |
 | **Kitchen** | Kitchen work queue, preparation state, and ingredient stock validation. | Java, Quarkus, Redis | Consumes and emits Room Service workflow messages through Redis Streams. |
 
+## Event Storming
+
+The bounded contexts came out of Event Storming sessions, which mapped each business flow as a timeline of commands, domain events, policies and the external services involved. Two of the resulting boards are shown below (the original sticky notes are in Spanish; click an image to view it at full size).
+
+**Lobby context: check-in and check-out.** The Lobby verifies the guest's reservation and charges any unpaid check-in ticket through Billing ("Servicio Cobranzas"); a successful check-in announces that the room is occupied and schedules its cleaning. At check-out, every pending ticket for the stay must be paid before the room is announced as released and sent for cleaning.
+
+<p align="center">
+  <a href="readme/event-storming-lobby.png"><img src="readme/event-storming-lobby.png" alt="Event Storming board for the Lobby context, covering check-in and check-out" width="850"></a>
+</p>
+
+**Room service context: placing an order.** A guest places an order, the Kitchen is notified, and the order either completes or is cancelled with the guest informed of the problem. This board is from the initial modeling; in the final implementation, the Billing ticket is created before the Kitchen starts preparing the order, as described in the next section.
+
+<p align="center">
+  <a href="readme/event-storming-roomservice.png"><img src="readme/event-storming-roomservice.png" alt="Event Storming board for the Room Service context, covering a guest's food order" width="850"></a>
+</p>
+
 ## Distributed transaction: a room-service order
 
 The room-service order demonstrates the architectural trade-off at the center of the project. A conventional database transaction cannot atomically span Room Service, Kitchen, and Billing, so **Room Service acts as the orchestrator** and preserves business consistency with state transitions and compensating operations.
@@ -73,7 +90,7 @@ The project used a **multi-repository** setup because every service has a differ
 
 ```mermaid
 flowchart LR
-    A[Commit / merge to main] --> B[Lint, unit tests, build image]
+    A[Commit / merge to main] --> B[Build, unit tests and lint where relevant]
     B --> C[Push image to GitLab Container Registry]
     C --> D[Deploy Helm release to staging via GitLab Agent]
     D --> E[Run downstream E2E scenarios]
@@ -82,13 +99,16 @@ flowchart LR
 ```
 
 - GitLab Agents provide the CI jobs with controlled access to the Kubernetes clusters; the pipeline runs `kubectl` and `helm` through the agent rather than exposing cluster credentials to every repository.
-- Staging and production use separate namespaces for each microservice, preventing cross-environment service-discovery and configuration collisions.
+- Staging and production are separate clusters, each connected to GitLab through its own agent: a self-hosted k3s cluster for staging, and the self-managed cluster on AWS EC2 for production. In both, every microservice is deployed to its own namespace.
+- Every service pipeline also includes GitLab's SAST and Secret Detection scans.
 - A service change automatically deploys to staging and triggers the dedicated downstream E2E test repository. Production deployment is deliberately a manual approval after those tests pass.
 - Helm charts package the Deployments, Services, Ingress routes, resource configuration, and environment-specific dependency URLs for each service.
 
 ## Infrastructure and observability
 
-Terraform provisions the AWS foundation, including EC2 instances for the Kubernetes cluster and the S3-hosted frontend. The shared-infrastructure repository then deploys the platform components as Helm releases:
+The production cluster is self-managed rather than running on EKS: Terraform provisions the EC2 instances, and setup scripts install Kubernetes on them with kubeadm and CRI-O. The Terraform and cluster scripts are based on a guide provided by the course, written by Franco Rupnik; the team extended them to assign an IAM role to the instances and to host the frontend in an S3 bucket (see [`shared-infrastructure/ec2-deploy`](shared-infrastructure/ec2-deploy)). Since AWS doesn't manage this cluster, integrations such as EBS volumes and the Application Load Balancer had to be installed and configured on it directly.
+
+The shared-infrastructure repository then deploys the platform components as Helm releases:
 
 - PostgreSQL, MongoDB, Redis, and Kafka
 - Traefik ingress controller, exposed through an AWS Application Load Balancer
@@ -104,6 +124,17 @@ The architecture intentionally treats observability as a first-class platform co
 <p align="center">
   <img src="readme/aws-infra.png" alt="AWS infrastructure overview" width="850">
 </p>
+
+## Challenges
+
+- **Tracing across five frameworks:** Rust (Axum), Go (Gin), Python (FastAPI), Micronaut and Quarkus each needed their own OpenTelemetry setup, and trace context had to be carried through Kafka and Redis Streams so that asynchronous work appears in the same trace as the request that caused it.
+- **The distributed transaction:** designing the room-service order flow so that every failure, whether a Kitchen rejection, a Billing error or a failed preparation, leaves Room Service, Kitchen and Billing in a consistent state.
+- **AWS on a self-managed cluster:** getting persistent storage (EBS CSI driver) and ingress through an Application Load Balancer to work on a kubeadm cluster, within the permissions of an AWS Academy lab account.
+- **Pipelines for six toolchains:** keeping one deployment shape (staging, E2E gate, manual promotion to production) across Rust, Java, Go and Python builds.
+
+## Final demonstration
+
+For the final presentation, the team deployed the whole system live, starting from an empty cluster. After `terraform apply` created the infrastructure and the GitLab Agent was installed on the cluster, the pipelines deployed the shared infrastructure and then every microservice. The team then walked through the business flows from the frontend and followed a room-service order across services in its distributed trace in OpenObserve.
 
 ## Repository map
 
@@ -126,3 +157,10 @@ The E2E test suite validates business flows against the staging environment rath
 - Creating and confirming a reservation while preventing double-booking;
 - Checking a guest in and out, then verifying the resulting Kafka lifecycle events and cleaning work;
 - Creating a room-service order, asserting Kitchen messaging and Billing ticket creation, completing the order, and checking out.
+
+## Team
+
+- Santiago Ballerini
+- Juan Ignacio Causse
+- Guido De Caro
+- Thomas Mizrahi
